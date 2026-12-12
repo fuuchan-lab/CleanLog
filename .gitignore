@@ -9,3 +9,12 @@ android/local.properties
 *.keystore
 *.jks
 node_modules
+
+# 有料版の Android（TWA）: ビルド結果は Git に入れない
+android-paid/.gradle/
+android-paid/build/
+android-paid/app/build/
+android-paid/*.aab
+android-paid/*.apk
+android-paid/*.idsig
+android-paid/local.properties
