@@ -1029,6 +1029,17 @@ async function fetchDriveUserAvatar() {
     const data = await response.json();
     driveUserAvatarUrl = data.picture || null;
     driveUserEmail = data.email || null;
+    // 広告を出さない人かを調べる。メールは、ログインの権限（drive.file）のままドライブの about から得る
+    let allowEmail = data.email || null;
+    if (!allowEmail) {
+      try {
+        const about = await driveFetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)');
+        allowEmail = ((await about.json()).user || {}).emailAddress || null;
+      } catch {
+        allowEmail = null;
+      }
+    }
+    if (window.adsAllowlist) window.adsAllowlist(allowEmail);
   } catch {
     driveUserAvatarUrl = null;
     driveUserEmail = null;
