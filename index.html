@@ -416,6 +416,9 @@
       </div>
     </div>
 
+    <!-- Google ドライブの読み書きや ZIP 作りを待ってもらう間に出す表示（app.js の startBusy） -->
+    <p id="busyBanner" class="loading-banner" role="status" aria-live="polite" hidden><span class="hourglass" aria-hidden="true">⏳</span><span id="busyText"></span></p>
+
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script
       src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
