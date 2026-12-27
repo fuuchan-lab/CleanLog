@@ -190,7 +190,13 @@ const driveConfig = {
 let isGoogleLoggedIn = false;
 let driveAccessToken = null;
 let driveFolderId = null;
-let driveTokenClient = null;
+// ドライブへのアクセスのチェックを外された後は、次のログインで確認画面を必ず出す（チェックを入れ直せるように）
+let driveForceConsent = false;
+/**
+ * 前回のログインのトークンが切れていて、開いた時に無言で取り直せなかった（ブラウザが操作なしのポップアップを止めるため）。
+ * ログアウトはせず「ログイン中」のまま表示し、次に画面をタップした時に取り直す。取り直すまで読み込み・保存はしない
+ */
+let driveNeedsReauth = false;
 let driveUserAvatarUrl = null;
 let driveUserEmail = null;
 const driveImageUrlCache = new Map();
@@ -390,8 +396,8 @@ function applyTranslations() {
   settingsButton.setAttribute('aria-label', t('settings') + 'を開く');
   settingsButton.title = t('settings');
   dateRangeButton.setAttribute('aria-label', t('selectPeriod'));
-  googleLoginText.textContent = isGoogleLoggedIn ? t('connected') : t('login');
-  googleLoginText.classList.toggle('connected', isGoogleLoggedIn);
+  googleLoginText.textContent = isGoogleLoggedIn || driveNeedsReauth ? t('connected') : t('login');
+  googleLoginText.classList.toggle('connected', isGoogleLoggedIn || driveNeedsReauth);
   document.querySelector('#accountModalTitle').textContent = t('account');
   closeAccountModal.setAttribute('aria-label', t('close'));
   switchAccountButton.textContent = t('switchAccount');
@@ -1007,8 +1013,8 @@ window.addEventListener('online', updateLiveIndicator);
 window.addEventListener('offline', updateLiveIndicator);
 
 function updateLoginState() {
-  googleLoginText.textContent = isGoogleLoggedIn ? t('connected') : t('login');
-  googleLoginText.classList.toggle('connected', isGoogleLoggedIn);
+  googleLoginText.textContent = isGoogleLoggedIn || driveNeedsReauth ? t('connected') : t('login');
+  googleLoginText.classList.toggle('connected', isGoogleLoggedIn || driveNeedsReauth);
   googleLoginButton.style.opacity = isGoogleLoggedIn ? '1' : '0.96';
   updateLiveIndicator();
 
@@ -1039,6 +1045,8 @@ async function fetchDriveUserAvatar() {
         allowEmail = null;
       }
     }
+    // 次のログインで Google に伝えて、アカウントを選ぶ画面を飛ばす
+    setLoginHint(allowEmail);
     if (window.adsAllowlist) window.adsAllowlist(allowEmail);
   } catch {
     driveUserAvatarUrl = null;
@@ -1081,6 +1089,36 @@ function clearStoredDriveAccessToken() {
   localStorage.removeItem(DRIVE_TOKEN_KEY);
 }
 
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const LOGIN_HINT_KEY = 'cleanlog-login-hint';
+// ログインの画面が閉じた通知は、スマホなどでトークンより先に届くことがある。この間にトークンが届けば成功にする
+const LOGIN_GRACE_MS = 8000;
+
+/** 前回ログインしたアカウントのメールアドレス。Google に伝えると、アカウントを選ぶ画面を飛ばせる */
+function getLoginHint() {
+  try {
+    return localStorage.getItem(LOGIN_HINT_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function setLoginHint(email) {
+  try {
+    if (email) localStorage.setItem(LOGIN_HINT_KEY, email);
+    else localStorage.removeItem(LOGIN_HINT_KEY);
+  } catch {
+    // 保存できなくても、ログイン自体には影響しない
+  }
+}
+
+/**
+ * アクセストークンを取得する。
+ * 確認画面は、まだ許可していない時だけ Google が出す（prompt ''）。毎回 consent にすると、許可済みでも
+ * ログインのたびに確認画面を通ることになるため。アカウントの切り替えは select_account。
+ * ブラウザは、ユーザーの操作から離れたポップアップを止める (popup_failed_to_open)。そのため、
+ * 呼び出し元は操作の直後に await を挟まずに呼ぶこと（この関数も、その場で requestAccessToken を呼ぶ）。
+ */
 function getDriveAccessToken(interactive = true, promptOverride = null) {
   return new Promise((resolve, reject) => {
     if (!window.google || !google.accounts || !google.accounts.oauth2) {
@@ -1088,28 +1126,79 @@ function getDriveAccessToken(interactive = true, promptOverride = null) {
       return;
     }
 
-    if (!driveTokenClient) {
-      driveTokenClient = google.accounts.oauth2.initTokenClient({
-        client_id: driveConfig.clientId,
-        scope: driveConfig.scope,
-        callback: () => {},
-      });
-    }
-
-    driveTokenClient.callback = (response) => {
-      if (response.error) {
-        reject(response);
-        return;
-      }
-      driveAccessToken = response.access_token;
-      storeDriveAccessToken(driveAccessToken, response.expires_in);
-      resolve(driveAccessToken);
+    let settled = false;
+    let graceTimer = null;
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(graceTimer);
+      settle(value);
     };
 
-    driveTokenClient.requestAccessToken({
-      prompt: promptOverride ?? (interactive && !driveAccessToken ? 'consent' : ''),
+    const client = google.accounts.oauth2.initTokenClient({
+      client_id: driveConfig.clientId,
+      scope: driveConfig.scope,
+      callback: (response) => {
+        if (response.error) {
+          finish(reject, new Error(response.error));
+          return;
+        }
+        // 確認画面では、項目ごとにチェックを外して許可できる。ドライブへのアクセスが外されていたら失敗にする
+        if (!google.accounts.oauth2.hasGrantedAllScopes(response, DRIVE_SCOPE)) {
+          driveForceConsent = true;
+          finish(reject, new Error('drive_scope_not_granted'));
+          return;
+        }
+        driveForceConsent = false;
+        driveAccessToken = response.access_token;
+        storeDriveAccessToken(driveAccessToken, response.expires_in);
+        finish(resolve, driveAccessToken);
+      },
+      // ログインの画面を閉じた・開けなかった場合。これがないと処理が終わらず「接続中」のままになる
+      error_callback: (error) => {
+        if (error.type === 'popup_closed') {
+          graceTimer = setTimeout(() => finish(reject, new Error('popup_closed')), LOGIN_GRACE_MS);
+          return;
+        }
+        finish(reject, new Error(error.type || 'login_failed'));
+      },
     });
+
+    const prompt = promptOverride ?? (interactive && driveForceConsent ? 'consent' : '');
+    // アカウントを選び直す時は、前回のアカウントを伝えない
+    const hint = prompt === 'select_account' ? null : getLoginHint();
+    client.requestAccessToken(hint ? { prompt, login_hint: hint } : { prompt });
   });
+}
+
+/** 開いた時の無言の取り直しが、ユーザーの操作がないために失敗したか（次のタップで取り直せば済むので、ログアウトしない） */
+function needsUserGesture(error) {
+  return error instanceof Error && [
+    'popup_failed_to_open',
+    'popup_closed',
+    'interaction_required',
+    'login_required',
+    'consent_required',
+  ].includes(error.message);
+}
+
+/** 「ログイン中」のまま表示し、次に画面をタップした時にトークンを取り直して記録を読み込む */
+function waitForReauthTap() {
+  driveNeedsReauth = true;
+  isGoogleLoggedIn = false;
+  driveAccessToken = null;
+  updateLoginState();
+  const onClick = (event) => {
+    document.removeEventListener('click', onClick, true);
+    if (!driveNeedsReauth) return;
+    driveNeedsReauth = false;
+    // このタップは取り直しだけに使う（トークンがないまま保存などの操作が動かないように）
+    event.preventDefault();
+    event.stopPropagation();
+    // ポップアップは操作の直後にしか開けないので、await を挟まずに呼ぶ。許可済みなら Google の画面は開いてすぐ閉じる
+    connectToDrive();
+  };
+  document.addEventListener('click', onClick, true);
 }
 
 async function driveFetch(path, options = {}, allowRetry = true) {
@@ -1338,10 +1427,12 @@ async function signOutOfDrive() {
   const tokenToRevoke = driveAccessToken;
 
   isGoogleLoggedIn = false;
+  driveNeedsReauth = false;
   driveAccessToken = null;
   driveFolderId = null;
   driveUserAvatarUrl = null;
   driveUserEmail = null;
+  setLoginHint(null);
   isDeviceLimited = false;
   devicesLoaded = false;
   driveImageUrlCache.clear();
@@ -1399,7 +1490,12 @@ async function restoreDriveSession() {
     await fetchDriveUserAvatar();
     updateLoginState();
     await registerDeviceAndLoad();
-  } catch {
+  } catch (error) {
+    // トークンが切れていて、操作がないために取り直せなかっただけなら、ログアウトしない。次のタップで取り直す
+    if (needsUserGesture(error)) {
+      waitForReauthTap();
+      return;
+    }
     isGoogleLoggedIn = false;
     driveAccessToken = null;
     localStorage.removeItem(DRIVE_SESSION_KEY);
