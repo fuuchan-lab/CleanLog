@@ -1,7 +1,7 @@
 // オフライン対応。オンラインの時は常に最新のファイルを取りに行き、電波がない時は最後に見たものを使う。
-const CACHE = 'cleanlog-v4';
+const CACHE = 'cleanlog-v5';
 const SHELL = [
-  './', 'index.html', 'styles.css', 'app.js', 'ads.js', 'devices.js', 'export.js',
+  './', 'index.html', 'styles.css', 'app.js', 'ads.js', 'appver.js', 'devices.js', 'export.js',
   'manifest.json', 'help.html', 'privacy.html', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/favicon.svg',
   'icons/favicon.ico',
 ];
@@ -15,7 +15,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => Promise.all(SHELL.map((url) => cache.add(url).catch(() => {}))))
+      .then((cache) => Promise.all(SHELL.map((url) => cache.add(new Request(url, { cache: 'reload' })).catch(() => {}))))
       .then(() => self.skipWaiting()),
   );
 });
@@ -37,9 +37,13 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(networkFirst(request));
 });
 
+// 同じサイトのファイルは、ブラウザに残った古いものを使わず、必ずサーバーに確かめる
+const fromNetwork = (request) =>
+  new URL(request.url).origin === self.location.origin ? fetch(request.url, { cache: 'no-cache', credentials: 'same-origin' }) : fetch(request);
+
 /** ページの取得。時間内に返事が無く、保存したページがあれば、それを先に出す（取得は裏で続け、届いたら保存する） */
 function fetchWithTimeout(request, cache) {
-  const network = fetch(request);
+  const network = fromNetwork(request);
   network
     .then((response) => {
       if (response.status === 200) cache.put(request, response.clone()).catch(() => {});
@@ -60,7 +64,7 @@ function fetchWithTimeout(request, cache) {
 async function networkFirst(request) {
   const cache = await caches.open(CACHE);
   try {
-    const response = await (request.mode === 'navigate' ? fetchWithTimeout(request, cache) : fetch(request));
+    const response = await (request.mode === 'navigate' ? fetchWithTimeout(request, cache) : fromNetwork(request));
     if (response.status === 200) cache.put(request, response.clone()).catch(() => {});
     return response;
   } catch (error) {

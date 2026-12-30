@@ -213,6 +213,8 @@ let devicesLoaded = false;
 let lastDevices = [];
 // いま待ってもらっている処理の文言キー（砂時計の表示用）
 const busyKeys = [];
+// 読み込みや保存の途中は、新しい版への切り替えを待つ（appver.js）
+window.appBusy = () => busyKeys.length > 0;
 
 const dateRange = {
   start: '',
