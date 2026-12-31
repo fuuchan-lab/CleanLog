@@ -6,7 +6,7 @@ Play Console にそのまま貼り付けて使います。
 - アプリ名（30文字まで）: CleanLog
 - パッケージ名: net.doitmyself.cleanlog
 - カテゴリ: ライフスタイル
-- 連絡先メール: hirai.youandme@gmail.com
+- 連絡先メール: support@doitmyself.net
 - プライバシーポリシーのURL: https://cleanlog.doitmyself.net/privacy.html
 - ウェブサイト: https://cleanlog.doitmyself.net/
 
