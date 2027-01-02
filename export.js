@@ -40,7 +40,13 @@
     return { date, time };
   }
 
-  /** 複数のファイル（{ name, data: Uint8Array }）を1つの ZIP（Blob）にまとめる */
+  const LOAD_AHEAD = 3;
+
+  /**
+   * 複数のファイルを1つの ZIP（Blob）にまとめる。
+   * 中身は data（Uint8Array）か、load（Blob を返す関数。無ければ null）で渡す。load のもの（写真）は1つずつ読み、
+   * 圧縮済みなのでそのまま入れる。Blob のまま渡すので、全部の写真をメモリに広げずに済む
+   */
   async function createZip(entries) {
     const encoder = new TextEncoder();
     const { date, time } = dosDateTime();
@@ -48,13 +54,29 @@
     const central = [];
     let offset = 0;
     let centralSize = 0;
+    let count = 0;
 
-    for (const entry of entries) {
+    // 写真は、少し先の分まで並べて読んでおく（全部を一度に持たないように、先に読むのは LOAD_AHEAD 枚まで）
+    const loading = new Map();
+    const startLoading = (index) => {
+      if (loading.has(index) || !entries[index]?.load) return;
+      const task = entries[index].load();
+      task.catch(() => {}); // 失敗は、順番が来て await した時に受け取る
+      loading.set(index, task);
+    };
+
+    for (const [index, entry] of entries.entries()) {
+      for (let ahead = 0; ahead <= LOAD_AHEAD; ahead += 1) startLoading(index + ahead);
+      const blob = entry.load ? await loading.get(index) : null;
+      loading.delete(index);
+      if (entry.load && !blob) continue;
       const nameBytes = encoder.encode(entry.name);
-      const crc = crc32(entry.data);
-      const compressed = await deflate(entry.data);
+      const data = blob ? new Uint8Array(await blob.arrayBuffer()) : entry.data;
+      const crc = crc32(data);
+      const compressed = blob ? null : await deflate(data);
       const method = compressed ? 8 : 0;
-      const body = compressed || entry.data;
+      const bodyLength = (compressed || data).length;
+      count += 1;
 
       const local = new DataView(new ArrayBuffer(30));
       local.setUint32(0, 0x04034b50, true);
@@ -64,11 +86,11 @@
       local.setUint16(10, time, true);
       local.setUint16(12, date, true);
       local.setUint32(14, crc, true);
-      local.setUint32(18, body.length, true);
-      local.setUint32(22, entry.data.length, true);
+      local.setUint32(18, bodyLength, true);
+      local.setUint32(22, data.length, true);
       local.setUint16(26, nameBytes.length, true);
       local.setUint16(28, 0, true);
-      parts.push(local.buffer, nameBytes.slice(), body.slice());
+      parts.push(local.buffer, nameBytes, blob || compressed || data);
 
       const header = new DataView(new ArrayBuffer(46));
       header.setUint32(0, 0x02014b50, true);
@@ -79,20 +101,20 @@
       header.setUint16(12, time, true);
       header.setUint16(14, date, true);
       header.setUint32(16, crc, true);
-      header.setUint32(20, body.length, true);
-      header.setUint32(24, entry.data.length, true);
+      header.setUint32(20, bodyLength, true);
+      header.setUint32(24, data.length, true);
       header.setUint16(28, nameBytes.length, true);
       header.setUint32(42, offset, true);
       central.push(header.buffer, nameBytes);
 
-      offset += 30 + nameBytes.length + body.length;
+      offset += 30 + nameBytes.length + bodyLength;
       centralSize += 46 + nameBytes.length;
     }
 
     const end = new DataView(new ArrayBuffer(22));
     end.setUint32(0, 0x06054b50, true);
-    end.setUint16(8, entries.length, true);
-    end.setUint16(10, entries.length, true);
+    end.setUint16(8, count, true);
+    end.setUint16(10, count, true);
     end.setUint32(12, centralSize, true);
     end.setUint32(16, offset, true);
 
@@ -265,11 +287,13 @@
    *   categories    種類の一覧（key, label, labelEn, color）
    *   categoryLabel 種類の表示名を返す関数（key → 文字列）
    *   loadPhoto     記録の写真（Blob）を返す関数。無ければ null
-   * 戻り値: { baseName, workbookName, dataName, entries }
+   * 戻り値: { baseName, workbookName, dataName, entries }。写真の entries は { name, record, load } で、中身は使う時に load で読む
    */
   async function buildPackage({ appName, lang, records, categories, categoryLabel, loadPhoto, now = new Date() }) {
     const L = LABELS[lang] || LABELS.ja;
-    const sorted = [...records].sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
+    // 日付は、保存したままなら 2026-09-12、編集した後は 2026/09/12 と書き方が分かれるので、そろえて比べる
+    const sortKey = (r) => `${String(r.date).replace(/-/g, '/')} ${String(r.time).padStart(5, '0')}`;
+    const sorted = [...records].sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
     const recordsSheet = {
       name: L.sheetRecords,
@@ -322,13 +346,7 @@
       const name = photoName(appName, r);
       if (used.has(name)) continue;
       used.add(name);
-      let blob = null;
-      try {
-        blob = await loadPhoto(r);
-      } catch (e) {
-        console.error('[export-photo]', e);
-      }
-      if (blob) entries.push({ name, data: new Uint8Array(await blob.arrayBuffer()) });
+      entries.push({ name, record: r, load: () => loadPhoto(r) });
     }
     return { baseName, workbookName, dataName, entries };
   }

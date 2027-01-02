@@ -127,6 +127,8 @@ const bottomDock = document.getElementById('bottomDock');
 const dashStats = document.getElementById('dashStats');
 const dashBody = document.getElementById('dashBody');
 let activeTab = 'map';
+// 一覧が古いか（見えていない間は描き直さず、一覧を開いた時に描く）
+let recordListStale = false;
 const settingsModal = document.getElementById('settingsModal');
 const closeSettingsModal = document.getElementById('closeSettingsModal');
 const settingsCategoryList = document.getElementById('settingsCategoryList');
@@ -199,12 +201,22 @@ let driveForceConsent = false;
 let driveNeedsReauth = false;
 let driveUserAvatarUrl = null;
 let driveUserEmail = null;
-const driveImageUrlCache = new Map();
+// ログインのたび・ログアウトのたびに進む番号。前のアカウントでの読み込みや保存の続きが、後から混ざらないようにする
+let driveSession = 0;
+let driveTokenExpiresAt = 0;
+let driveFolderIds = [];
+// この画面で保存した記録。読み込みと保存が重なった時に、一覧から落とさないため
+const savedRecords = new Set();
+const photos = window.LogPhotos.create({ download: downloadDrivePhoto });
 let activeCategoryKeys = [...categories.map((category) => category.key), 'unclassified'];
 let currentLanguage = localStorage.getItem('cleanlog-language') || (navigator.language.toLowerCase().startsWith('ja') ? 'ja' : 'en');
 let selectedPhotoFile = null;
 let selectedPhotoLocation = null;
 let selectedPhotoSource = 'camera';
+// 入力画面を開くたびに進む番号。前の写真の位置の取得や保存が、次の記録の入力に混ざらないようにする
+let recordFormId = 0;
+// 保存に失敗した記録の途中経過。もう一度「保存」を押した時に、同じファイルを二重に作らないために使う
+let unfinishedSave = null;
 let activeDetailRecord = null;
 let pendingDetailLocation = null;
 let isExporting = false;
@@ -250,6 +262,7 @@ const translations = {
     busyLoading: 'Google ドライブから記録を読み込んでいます。この画面のままお待ちください…',
     busySaving: 'Google ドライブに保存しています。この画面のままお待ちください…',
     busyUpdating: 'Google ドライブの記録を更新しています…',
+    busyDeleting: 'Google ドライブからファイルを削除しています…',
     busyExportDrive: 'Excel と写真を Google ドライブに書き出しています。この画面のままお待ちください…',
     busyExportZip: 'ZIP を作っています。この画面のままお待ちください…',
     busyDevices: 'Google ドライブから端末の一覧を読み込んでいます…',
@@ -307,6 +320,7 @@ const translations = {
     busyLoading: 'Loading your records from Google Drive. Please keep this screen open…',
     busySaving: 'Saving to Google Drive. Please keep this screen open…',
     busyUpdating: 'Updating the record in Google Drive…',
+    busyDeleting: 'Removing the files from Google Drive…',
     busyExportDrive: 'Exporting the Excel file and photos to Google Drive. Please keep this screen open…',
     busyExportZip: 'Creating the ZIP file. Please keep this screen open…',
     busyDevices: 'Loading the device list from Google Drive…',
@@ -349,15 +363,27 @@ function getCategoryLabel(category) {
 function buildPlaceholderImage(color, label) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240">`
     + `<rect width="240" height="240" fill="${color}"/>`
-    + `<text x="120" y="146" font-family="sans-serif" font-size="104" fill="#fff8f1" text-anchor="middle">${label}</text>`
+    + `<text x="120" y="146" font-family="sans-serif" font-size="104" fill="#fff8f1" text-anchor="middle">${escapeHtml(label)}</text>`
     + `</svg>`;
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
 function getRecordImageSrc(record) {
-  if (record.image) return record.image;
+  const loaded = record.photoFileId && photos.peek(record.photoFileId);
+  if (loaded) return loaded;
   const category = categoryMap[record.category] || categoryMap.unclassified;
   return buildPlaceholderImage(category.color, getCategoryLabel(category).slice(0, 1));
+}
+
+/** img に記録の写真を出す。まだ読み込んでいない時は、仮の画像を出しておいて、届いたら入れ替える */
+function showRecordPhoto(img, record, isCurrent = () => true) {
+  img.src = getRecordImageSrc(record);
+  if (!record.photoFileId) return;
+  photos.load(record.photoFileId).then(({ url }) => {
+    if (isCurrent() && img.src !== url) img.src = url;
+  }).catch(() => {
+    // 読めない時は、仮の画像のまま
+  });
 }
 
 function getRecordPlaceText(record) {
@@ -685,7 +711,7 @@ function renderDateRangeSummary() {
   renderDashboard();
 }
 
-function escapeDashText(value) {
+function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 }
 
@@ -703,11 +729,11 @@ function renderDashboard() {
     [t('dashLocated'), inRange.filter(hasValidCoordinates).length],
   ];
   dashStats.innerHTML = stats
-    .map(([label, value]) => `<div class="dash-stat"><span class="value">${value}</span><span class="label">${escapeDashText(label)}</span></div>`)
+    .map(([label, value]) => `<div class="dash-stat"><span class="value">${value}</span><span class="label">${escapeHtml(label)}</span></div>`)
     .join('');
 
   if (inRange.length === 0) {
-    dashBody.innerHTML = `<p class="dash-empty">${escapeDashText(t('dashEmpty'))}</p>`;
+    dashBody.innerHTML = `<p class="dash-empty">${escapeHtml(t('dashEmpty'))}</p>`;
     return;
   }
 
@@ -737,10 +763,10 @@ function renderDashboard() {
   const bars = (rows) => {
     const max = Math.max(...rows.map((row) => row.count), 1);
     return rows
-      .map((row) => `<div class="dash-row"><span class="dash-name"><i style="background:${row.color}"></i>${escapeDashText(row.label)}</span><span class="dash-bar"><span style="width:${Math.max(4, Math.round((row.count / max) * 100))}%;background:${row.color}"></span></span><span class="dash-count">${row.count}</span></div>`)
+      .map((row) => `<div class="dash-row"><span class="dash-name"><i style="background:${row.color}"></i>${escapeHtml(row.label)}</span><span class="dash-bar"><span style="width:${Math.max(4, Math.round((row.count / max) * 100))}%;background:${row.color}"></span></span><span class="dash-count">${row.count}</span></div>`)
       .join('');
   };
-  dashBody.innerHTML = `<h3 class="dash-heading">${escapeDashText(t('dashByType'))}</h3>${bars(typeRows)}<h3 class="dash-heading">${escapeDashText(t('dashByMonth'))}</h3>${bars(monthRows)}`;
+  dashBody.innerHTML = `<h3 class="dash-heading">${escapeHtml(t('dashByType'))}</h3>${bars(typeRows)}<h3 class="dash-heading">${escapeHtml(t('dashByMonth'))}</h3>${bars(monthRows)}`;
 }
 
 // 下のナビゲーションで表示を切り替える（撮影・記録 = 地図、データ一覧、ダッシュボード）
@@ -759,6 +785,7 @@ function setTab(tab) {
     setTimeout(() => window.map.invalidateSize(), 0);
   }
   if (tab === 'dashboard') renderDashboard();
+  if (tab === 'list' && recordListStale) renderRecords();
   window.scrollTo(0, 0);
 }
 
@@ -862,16 +889,25 @@ function getPhotoExifLocation(metadata) {
   };
 }
 
+function clearPhotoPreview() {
+  const url = photoPreview.getAttribute('src');
+  if (url) URL.revokeObjectURL(url);
+  photoPreview.removeAttribute('src');
+}
+
 async function handlePhotoFile(file) {
   if (!file) return;
 
   selectedPhotoFile = file;
   selectedPhotoLocation = null;
+  clearPhotoPreview();
   photoPreview.src = URL.createObjectURL(file);
   photoPreview.classList.remove('hidden');
   recordCategoryInput.value = classifyPhoto(file);
 
   const metadata = await readPhotoMetadata(file);
+  // 待っている間に、別の写真が選ばれた・画面が閉じられた
+  if (file !== selectedPhotoFile) return;
   const capturedDate = parseExifDate(metadata.DateTimeOriginal || metadata.CreateDate || metadata.ModifyDate);
   recordDateTimeInput.value = toDateTimeLocalValue(capturedDate || new Date(file.lastModified || Date.now()));
 
@@ -902,7 +938,10 @@ async function handlePhotoFile(file) {
     if (initialLocationPromise) {
       await initialLocationPromise;
     }
-    selectedPhotoLocation = getApproximateFallbackLocation(2 * 60 * 1000) || await requestPhotoLocation();
+    const location = getApproximateFallbackLocation(2 * 60 * 1000) || await requestPhotoLocation();
+    if (file !== selectedPhotoFile) return;
+    // 待っている間に「現在位置を記録」で入れた位置があれば、それを残す
+    selectedPhotoLocation = selectedPhotoLocation || location;
   }
 
   useCurrentLocationForRecordButton.classList.remove('hidden');
@@ -910,6 +949,7 @@ async function handlePhotoFile(file) {
 }
 
 async function handleUseCurrentLocationForRecord() {
+  const formId = recordFormId;
   useCurrentLocationForRecordButton.disabled = true;
   locationStatusText.classList.remove('hidden', 'error', 'approximate');
   locationStatusText.textContent = currentLanguage === 'ja' ? '現在地を取得中…' : 'Getting current location…';
@@ -917,6 +957,7 @@ async function handleUseCurrentLocationForRecord() {
   const location = await requestPhotoLocation();
 
   useCurrentLocationForRecordButton.disabled = false;
+  if (formId !== recordFormId) return;
 
   if (location) {
     selectedPhotoLocation = location;
@@ -978,9 +1019,11 @@ async function openRecordModal(source = 'camera') {
     return;
   }
 
+  recordFormId += 1;
+  unfinishedSave = null;
   recordModal.classList.remove('hidden');
   recordForm.reset();
-  photoPreview.removeAttribute('src');
+  clearPhotoPreview();
   photoPreview.classList.add('hidden');
   locationStatusText.classList.add('hidden');
   locationStatusText.textContent = '';
@@ -1004,6 +1047,10 @@ async function openRecordModal(source = 'camera') {
 
 function closeRecordModalView() {
   recordModal.classList.add('hidden');
+  // 保存中に閉じた時は、失敗したら入力画面を出し直せるように残しておく
+  if (saveRecordButton.disabled) return;
+  selectedPhotoFile = null;
+  clearPhotoPreview();
 }
 
 /** ログイン中で、オンラインの間だけ、ログインボタンの縁を緑にして点滅させる */
@@ -1032,11 +1079,10 @@ function updateLoginState() {
 }
 
 async function fetchDriveUserAvatar() {
+  const session = driveSession;
   try {
     const response = await driveFetch('https://www.googleapis.com/oauth2/v2/userinfo');
     const data = await response.json();
-    driveUserAvatarUrl = data.picture || null;
-    driveUserEmail = data.email || null;
     // 広告を出さない人かを調べる。メールは、ログインの権限（drive.file）のままドライブの about から得る
     let allowEmail = data.email || null;
     if (!allowEmail) {
@@ -1047,13 +1093,19 @@ async function fetchDriveUserAvatar() {
         allowEmail = null;
       }
     }
+    // 待っている間にログアウトした・アカウントを替えた
+    if (session !== driveSession) return;
+    driveUserAvatarUrl = data.picture || null;
+    driveUserEmail = allowEmail;
     // 次のログインで Google に伝えて、アカウントを選ぶ画面を飛ばす
     setLoginHint(allowEmail);
     if (window.adsAllowlist) window.adsAllowlist(allowEmail);
   } catch {
+    if (session !== driveSession) return;
     driveUserAvatarUrl = null;
     driveUserEmail = null;
   }
+  updateLoginState();
 }
 
 function isDriveConfigured() {
@@ -1064,6 +1116,7 @@ const DRIVE_TOKEN_KEY = 'cleanlog-drive-token';
 
 function storeDriveAccessToken(accessToken, expiresInSeconds) {
   const expiresInMs = Number(expiresInSeconds) > 0 ? Number(expiresInSeconds) * 1000 : 55 * 60 * 1000;
+  driveTokenExpiresAt = Date.now() + expiresInMs;
   try {
     localStorage.setItem(DRIVE_TOKEN_KEY, JSON.stringify({
       accessToken,
@@ -1081,6 +1134,7 @@ function getStoredDriveAccessToken() {
     const parsed = JSON.parse(raw);
     if (!parsed.accessToken || !Number.isFinite(parsed.expiresAt)) return null;
     if (parsed.expiresAt <= Date.now() + 30000) return null;
+    driveTokenExpiresAt = parsed.expiresAt;
     return parsed.accessToken;
   } catch {
     return null;
@@ -1128,6 +1182,7 @@ function getDriveAccessToken(interactive = true, promptOverride = null) {
       return;
     }
 
+    const session = driveSession;
     let settled = false;
     let graceTimer = null;
     const finish = (settle, value) => {
@@ -1152,6 +1207,11 @@ function getDriveAccessToken(interactive = true, promptOverride = null) {
           return;
         }
         driveForceConsent = false;
+        // 待っている間にログアウトした・アカウントを替えた時は、このトークンを使わない
+        if (session !== driveSession) {
+          finish(reject, new Error('drive-session-ended'));
+          return;
+        }
         driveAccessToken = response.access_token;
         storeDriveAccessToken(driveAccessToken, response.expires_in);
         finish(resolve, driveAccessToken);
@@ -1203,61 +1263,121 @@ function waitForReauthTap() {
   document.addEventListener('click', onClick, true);
 }
 
-async function driveFetch(path, options = {}, allowRetry = true) {
-  const response = await fetch(path, {
-    ...options,
-    headers: {
-      ...options.headers,
-      Authorization: `Bearer ${driveAccessToken}`,
-    },
-  });
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  if (response.status === 401 && allowRetry) {
-    await getDriveAccessToken(false);
-    return driveFetch(path, options, false);
+let driveRenewal = null;
+
+/** トークンを取り直す。同時に何件もの通信が「期限切れ」になっても、ログインの画面は1つだけ開く */
+function renewDriveAccessToken() {
+  if (!driveRenewal) {
+    const renewal = getDriveAccessToken(false).finally(() => {
+      if (driveRenewal === renewal) driveRenewal = null;
+    });
+    driveRenewal = renewal;
   }
-
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => '');
-    throw new Error(`Drive API error ${response.status}: ${errorBody}`);
-  }
-
-  return response;
+  return driveRenewal;
 }
 
-async function ensureDriveFolder() {
+/**
+ * ボタンを押した処理の最初に、await を挟まずに呼ぶ。トークンの期限が近ければ、ここで取り直す。
+ * 通信してから期限切れに気づくと、押した操作から離れてしまい、ブラウザがログインの画面を止めるため。
+ */
+function ensureFreshToken() {
+  if (Date.now() < driveTokenExpiresAt - 5 * 60 * 1000) return Promise.resolve();
+  const ready = renewDriveAccessToken().catch((error) => {
+    if (Date.now() >= driveTokenExpiresAt) throw error; // 取り直せなくても、まだ切れていなければ今のトークンで続ける
+  });
+  ready.catch(() => {}); // 失敗は、呼び出し元が await した時に受け取る
+  return ready;
+}
+
+/** 通信の不調や Google 側の一時的なエラーか（ログインやデータの問題ではないので、後でやり直せば済む） */
+function isTemporaryError(error) {
+  return error instanceof TypeError
+    || error?.message === 'google-identity-not-loaded'
+    || error?.status === 429
+    || error?.status >= 500;
+}
+
+async function driveFetch(path, options = {}) {
+  const session = driveSession;
+  const method = options.method || 'GET';
+  let renewed = false;
+  for (let attempt = 0; ; attempt += 1) {
+    const token = driveAccessToken;
+    let response;
+    try {
+      response = await fetch(path, {
+        ...options,
+        headers: { ...options.headers, Authorization: `Bearer ${token}` },
+      });
+    } catch (error) {
+      // 通信が切れた時。読み込みだけは、そのままやり直しても二重にならない
+      if (method !== 'GET' || attempt >= 2 || navigator.onLine === false || session !== driveSession) throw error;
+      await wait(1000 * 2 ** attempt);
+      continue;
+    }
+    if (session !== driveSession) throw new Error('drive-session-ended');
+    if (response.ok) return response;
+
+    if (response.status === 401 && !renewed) {
+      renewed = true;
+      // 待っている間に、ほかの通信が取り直していれば、その新しいトークンを使う
+      if (token === driveAccessToken) await renewDriveAccessToken();
+      continue;
+    }
+
+    const errorBody = await response.text().catch(() => '');
+    const rateLimited = response.status === 429 || (response.status === 403 && /rateLimitExceeded/i.test(errorBody));
+    // 作成（POST）の 5xx は、作れていることがあるので、ここではやり直さない（uploadOnce が確かめてからやり直す）
+    if (attempt < 3 && (rateLimited || (response.status >= 500 && method !== 'POST'))) {
+      await wait(1000 * 2 ** attempt);
+      continue;
+    }
+    const error = new Error(`Drive API error ${response.status}: ${errorBody}`);
+    error.status = response.status;
+    throw error;
+  }
+}
+
+async function createDriveFolder(name, parentId = null) {
+  const response = await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name,
+      mimeType: 'application/vnd.google-apps.folder',
+      ...(parentId ? { parents: [parentId] } : {}),
+    }),
+  });
+  return (await response.json()).id;
+}
+
+/**
+ * アプリのフォルダーを探し、なければ作る。2台がほぼ同時に初めてログインすると、同じ名前のフォルダーが2つできる。
+ * その時は、すべてから読み、保存はどの端末も同じ（一番古い）フォルダーにする。
+ */
+async function ensureDriveFolders() {
   const query = encodeURIComponent(
     `name='${driveConfig.folderName}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
   );
   const listResponse = await driveFetch(
-    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&spaces=drive`,
+    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&orderBy=createdTime&spaces=drive`,
   );
-  const listData = await listResponse.json();
-  if (listData.files && listData.files.length > 0) {
-    return listData.files[0].id;
-  }
-
-  const createResponse = await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: driveConfig.folderName, mimeType: 'application/vnd.google-apps.folder' }),
-  });
-  const createData = await createResponse.json();
-  return createData.id;
+  const { files = [] } = await listResponse.json();
+  return files.length > 0 ? files.map((file) => file.id) : [await createDriveFolder(driveConfig.folderName)];
 }
 
 async function uploadFileToDrive(blob, name, mimeType, parentId) {
   const metadata = { name, parents: [parentId] };
   const boundary = `cleanlog-${Date.now()}`;
   const metadataPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n`;
-  const closeDelimiter = `\r\n--${boundary}--`;
-  const contentBuffer = await blob.arrayBuffer();
 
   const body = new Blob([
     metadataPart,
     `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
-    contentBuffer,
-    closeDelimiter,
+    blob,
+    `\r\n--${boundary}--`,
   ]);
 
   const response = await driveFetch(
@@ -1272,6 +1392,38 @@ async function uploadFileToDrive(blob, name, mimeType, parentId) {
   return data.id;
 }
 
+async function findDriveFile(name, parentId) {
+  const query = encodeURIComponent(`name='${name}' and '${parentId}' in parents and trashed=false`);
+  const response = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id)&spaces=drive`);
+  return (await response.json()).files?.[0]?.id || null;
+}
+
+/**
+ * 1つのファイルを、二重に作らずに保存する。返事が届かなかった時は、実は保存できていることがあるので、
+ * 同じ名前のファイルがないかを確かめてからやり直す。upload は { tried, fileId }（途中経過。次の「保存」にも引き継ぐ）
+ */
+async function uploadOnce(upload, blob, name, mimeType, parentId) {
+  for (let attempt = 0; !upload.fileId; attempt += 1) {
+    try {
+      if (upload.tried) {
+        const existingId = await findDriveFile(name, parentId);
+        if (existingId) {
+          // 見つかったものは前の「保存」の時の内容なので、いまの内容にする（写真は同じもの）
+          if (mimeType === 'application/json') await updateDriveFileContent(existingId, blob, mimeType);
+          upload.fileId = existingId;
+          break;
+        }
+      }
+      upload.tried = true;
+      upload.fileId = await uploadFileToDrive(blob, name, mimeType, parentId);
+    } catch (error) {
+      if (attempt >= 2 || !isTemporaryError(error) || navigator.onLine === false) throw error;
+      await wait(1500 * (attempt + 1));
+    }
+  }
+  return upload.fileId;
+}
+
 async function updateDriveFileContent(fileId, blob, mimeType) {
   await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
     method: 'PATCH',
@@ -1282,72 +1434,72 @@ async function updateDriveFileContent(fileId, blob, mimeType) {
 
 async function trashDriveFile(fileId) {
   if (!fileId) return;
-  await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ trashed: true }),
-  });
-}
-
-async function hydrateRecordImage(record) {
-  if (!record.photoFileId) return;
-
-  if (driveImageUrlCache.has(record.photoFileId)) {
-    record.image = driveImageUrlCache.get(record.photoFileId);
-    return;
-  }
-
   try {
-    const response = await driveFetch(`https://www.googleapis.com/drive/v3/files/${record.photoFileId}?alt=media`);
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    driveImageUrlCache.set(record.photoFileId, url);
-    record.image = url;
-  } catch {
-    // Keep whatever placeholder image the record already had.
+    await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trashed: true }),
+    });
+  } catch (error) {
+    // もうない（ほかの端末で消された）なら、消せたのと同じ
+    if (error.status !== 404) throw error;
   }
 }
 
-/** Runs fn for every item, a few at a time, so that hundreds of records do not fire hundreds of requests at once. */
-async function mapInBatches(items, batchSize, fn) {
-  const results = [];
-  for (let start = 0; start < items.length; start += batchSize) {
-    results.push(...(await Promise.all(items.slice(start, start + batchSize).map(fn))));
-  }
+async function downloadDrivePhoto(fileId) {
+  return (await driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`)).blob();
+}
+
+/** Runs fn for every item, at most `limit` at a time, so that hundreds of records do not fire hundreds of requests at once. */
+async function mapWithLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      try {
+        results[index] = await fn(items[index]);
+      } catch (error) {
+        next = items.length; // 1つ失敗したら、残りは始めない
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
 }
 
-/** Lists every record data file in the folder (Drive returns at most 100 per page by default, so follow the pages). */
-async function listRecordFiles() {
-  const query = encodeURIComponent(`'${driveFolderId}' in parents and mimeType='application/json' and trashed=false`);
-  const files = [];
-  let pageToken = '';
-  do {
-    const url =
-      `https://www.googleapis.com/drive/v3/files?q=${query}&fields=nextPageToken,files(id,name)&orderBy=name desc&pageSize=1000&spaces=drive` +
-      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
-    const listData = await (await driveFetch(url)).json();
-    files.push(...(listData.files || []));
-    pageToken = listData.nextPageToken || '';
-  } while (pageToken);
-  // 端末の登録ファイル（device-*.json）は記録ではないので、読み込まない
-  return files.filter((file) => !window.LogDevices.DEVICE_FILE_RE.test(file.name));
+/** 記録1件のデータ。読み込むまでの間にほかの端末で消されたものや、記録として読めないファイルは null（1件のために全体を止めない） */
+async function fetchRecord(file) {
+  let data;
+  try {
+    data = await (await driveFetch(`https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`)).json();
+  } catch (error) {
+    if (error.status !== 404 && !(error instanceof SyntaxError)) throw error;
+    console.error('[record]', file.name, error);
+    return null;
+  }
+  return data && typeof data.date === 'string' ? { ...data, dataFileId: file.id } : null;
 }
 
-async function loadRecordsFromDrive() {
-  const files = await listRecordFiles();
+async function loadRecordsFromDrive(folderFiles = null) {
+  const session = driveSession;
+  // 端末の登録ファイル（device-*.json）は記録ではないので、読み込まない
+  const files = (folderFiles || await listDriveFolderFiles())
+    .filter((file) => file.mimeType === 'application/json' && !window.LogDevices.DEVICE_FILE_RE.test(file.name))
+    .sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
 
-  const loadedRecords = await mapInBatches(files, 20, async (file) => {
-    const contentResponse = await driveFetch(`https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`);
-    const data = await contentResponse.json();
-    return { ...data, dataFileId: file.id };
-  });
+  const loadedRecords = (await mapWithLimit(files, 20, fetchRecord)).filter(Boolean);
+  if (session !== driveSession) throw new Error('drive-session-ended');
+
+  // 読み込んでいる間に保存した記録は、読み込んだ一覧に入っていないので足す
+  const listedIds = new Set(files.map((file) => file.id));
+  loadedRecords.unshift(...[...savedRecords].filter((record) => !listedIds.has(record.dataFileId)));
 
   loadedRecords.sort((a, b) => parseDate(b.date) - parseDate(a.date));
-  records.length = 0;
-  records.push(...loadedRecords);
-
-  await mapInBatches(records, 20, hydrateRecordImage);
+  records.splice(0, records.length);
+  for (const record of loadedRecords) records.push(record);
 
   setDefaultDateRange();
   renderRecords();
@@ -1380,6 +1532,56 @@ function renderBusyBanner() {
 
 const DRIVE_SESSION_KEY = 'cleanlog-drive-connected';
 
+// いま進めている、ログイン後の準備（フォルダー・端末の登録・読み込み）
+let driveEstablishing = null;
+
+/**
+ * トークンを取った後の準備。「ログイン」を続けて押した時などに重なると、フォルダーや端末の登録が
+ * 2つできるので、同じログインの間は1つだけ進める
+ */
+function establishDriveSession() {
+  if (driveEstablishing?.session === driveSession) return driveEstablishing.promise;
+  const session = driveSession;
+  const promise = (async () => {
+    const folderIds = await ensureDriveFolders();
+    if (session !== driveSession) throw new Error('drive-session-ended');
+    driveFolderIds = folderIds;
+    [driveFolderId] = folderIds;
+    isGoogleLoggedIn = true;
+    retryRestoreLater = false;
+    localStorage.setItem(DRIVE_SESSION_KEY, '1');
+    updateLoginState();
+    fetchDriveUserAvatar(); // 記録の読み込みを待たせない。失敗は中で受け止める
+    await registerDeviceAndLoad();
+  })();
+  const entry = { session, promise };
+  driveEstablishing = entry;
+  const clear = () => {
+    if (driveEstablishing === entry) driveEstablishing = null;
+  };
+  promise.then(clear, clear);
+  return promise;
+}
+
+/** Google のログインの部品（非同期に読み込む）が使えるようになるまで待つ */
+async function waitForGoogleIdentity() {
+  for (let waited = 0; waited < 10000 && navigator.onLine !== false; waited += 100) {
+    if (window.google?.accounts?.oauth2) return;
+    await wait(100);
+  }
+  if (!window.google?.accounts?.oauth2) throw new Error('google-identity-not-loaded');
+}
+
+/** 電波がない時に開いて部品を読めていなければ、読み込み直す（script は自分ではやり直さない） */
+function reloadGoogleIdentity() {
+  if (window.google?.accounts?.oauth2) return;
+  const script = document.createElement('script');
+  script.src = 'https://accounts.google.com/gsi/client';
+  script.async = true;
+  script.onload = script.onerror = () => script.remove();
+  document.head.append(script);
+}
+
 async function connectToDrive(promptOverride = null) {
   if (!isDriveConfigured()) {
     window.alert(t('clientIdMissingAlert'));
@@ -1395,19 +1597,21 @@ async function connectToDrive(promptOverride = null) {
   try {
     await getDriveAccessToken(true, promptOverride);
     endBusy = startBusy('busyLoading');
-    driveFolderId = await ensureDriveFolder();
-    isGoogleLoggedIn = true;
-    localStorage.setItem(DRIVE_SESSION_KEY, '1');
-    await fetchDriveUserAvatar();
-    updateLoginState();
-    await registerDeviceAndLoad();
+    await establishDriveSession();
     endBusy();
     return true;
-  } catch {
+  } catch (error) {
     endBusy?.();
+    // 待っている間に自分でログアウトした・アカウントを替えた時は、失敗ではない
+    if (error.message === 'drive-session-ended') return false;
     isGoogleLoggedIn = false;
-    localStorage.removeItem(DRIVE_SESSION_KEY);
-    clearStoredDriveAccessToken();
+    if (isTemporaryError(error)) {
+      // 通信の不調だけなら、次に開いた時にログインし直さなくて済むように、前回のログインを残す
+      reloadGoogleIdentity();
+    } else {
+      localStorage.removeItem(DRIVE_SESSION_KEY);
+      clearStoredDriveAccessToken();
+    }
     updateLoginState();
     window.alert(t('loginFailedAlert'));
     return false;
@@ -1428,6 +1632,12 @@ async function handleGoogleLogin() {
 async function signOutOfDrive() {
   const tokenToRevoke = driveAccessToken;
 
+  driveSession += 1;
+  retryRestoreLater = false;
+  savedRecords.clear();
+  unfinishedSave = null;
+  driveRenewal = null;
+  driveFolderIds = [];
   isGoogleLoggedIn = false;
   driveNeedsReauth = false;
   driveAccessToken = null;
@@ -1437,7 +1647,8 @@ async function signOutOfDrive() {
   setLoginHint(null);
   isDeviceLimited = false;
   devicesLoaded = false;
-  driveImageUrlCache.clear();
+  activeDetailRecord = null;
+  closeDetail();
   localStorage.removeItem(DRIVE_SESSION_KEY);
   clearStoredDriveAccessToken();
   updateLoginState();
@@ -1447,6 +1658,7 @@ async function signOutOfDrive() {
   renderRecords();
   renderMarkers(activeCategoryKeys);
   renderDateRangeSummary();
+  photos.clear();
 
   if (tokenToRevoke && window.google?.accounts?.oauth2?.revoke) {
     google.accounts.oauth2.revoke(tokenToRevoke, () => {});
@@ -1475,24 +1687,42 @@ function closeAccountModalView() {
   accountModal.classList.add('hidden');
 }
 
+// 通信の不調で、前回のログインに戻れなかったか（つながった時・画面に戻った時にやり直す）
+let retryRestoreLater = false;
+
+function retryRestore() {
+  if (!retryRestoreLater || isGoogleLoggedIn || navigator.onLine === false || document.visibilityState === 'hidden') return;
+  retryRestoreLater = false;
+  reloadGoogleIdentity();
+  driveSessionReadyPromise = restoreDriveSession();
+}
+
+window.addEventListener('online', retryRestore);
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') photos.release();
+  else retryRestore();
+});
+
 async function restoreDriveSession() {
   if (!isDriveConfigured() || localStorage.getItem(DRIVE_SESSION_KEY) !== '1') return;
 
   const endBusy = startBusy('busyLoading');
+  let hasToken = false;
   try {
     // Reuse a still-valid token from a previous page load first; it works even
     // when the browser blocks the third-party cookies that silent GIS reauth
     // (prompt: '') needs, which made reloads log the user back out.
     driveAccessToken = getStoredDriveAccessToken();
     if (!driveAccessToken) {
-      await getDriveAccessToken(false);
+      await waitForGoogleIdentity();
+      await renewDriveAccessToken();
     }
-    driveFolderId = await ensureDriveFolder();
-    isGoogleLoggedIn = true;
-    await fetchDriveUserAvatar();
-    updateLoginState();
-    await registerDeviceAndLoad();
+    hasToken = true;
+    await establishDriveSession();
   } catch (error) {
+    // 待っている間に、自分でログインし直した・ログアウトした
+    if (error.message === 'drive-session-ended' || (!hasToken && (isGoogleLoggedIn || driveEstablishing))) return;
     // トークンが切れていて、操作がないために取り直せなかっただけなら、ログアウトしない。次のタップで取り直す
     if (needsUserGesture(error)) {
       waitForReauthTap();
@@ -1500,6 +1730,12 @@ async function restoreDriveSession() {
     }
     isGoogleLoggedIn = false;
     driveAccessToken = null;
+    // 電波がないなど、通信の不調だけなら、ログアウトしない。つながった時にやり直す
+    if (isTemporaryError(error)) {
+      retryRestoreLater = true;
+      updateLoginState();
+      return;
+    }
     localStorage.removeItem(DRIVE_SESSION_KEY);
     clearStoredDriveAccessToken();
     updateLoginState();
@@ -1521,33 +1757,50 @@ async function saveRecordToDrive(event) {
     return;
   }
 
+  const tokenReady = ensureFreshToken();
+  const session = driveSession;
+  const formId = recordFormId;
+  const folderId = driveFolderId;
+  const source = selectedPhotoSource;
+  // 保存の途中で次の写真を撮り始めても混ざらないように、ここで控える
+  let location = selectedPhotoLocation;
   const file = selectedPhotoFile;
   const category = recordCategoryInput.value || 'unclassified';
   const categoryInfo = categoryMap[category] || categoryMap.unclassified;
   const title = getCategoryLabel(categoryInfo);
   const dateTimeValue = recordDateTimeInput.value || toDateTimeLocalValue(new Date());
   const [datePart, timePart] = dateTimeValue.split('T');
-  const id = Date.now();
+  // 同じ入力の「保存」をやり直す時は、前の続きから（同じ ID・同じファイル名で）保存する
+  if (!unfinishedSave || unfinishedSave.formId !== formId || unfinishedSave.file !== file) {
+    unfinishedSave = { formId, file, id: Date.now(), photo: {}, data: {} };
+  }
+  const save = unfinishedSave;
+  const { id } = save;
 
   saveRecordButton.disabled = true;
   // ボタンの「保存中…」の代わりに砂時計の表示を出す（位置情報の取得待ちも含めて、終わるまで）
   const endBusy = startBusy('busySaving');
 
-  if (selectedPhotoSource === 'camera' && !selectedPhotoLocation) {
+  if (source === 'camera' && !location) {
     // The page has been stable (showing the category/date fields) for a
     // while by now, rather than having just regained focus from the camera
     // app, so a live request here is far more likely to actually succeed.
     if (initialLocationPromise) {
       await initialLocationPromise;
     }
-    selectedPhotoLocation = await requestPhotoLocation() || getApproximateFallbackLocation();
-    updateLocationStatus();
+    location = await requestPhotoLocation() || getApproximateFallbackLocation();
+    if (formId === recordFormId) {
+      selectedPhotoLocation = location;
+      updateLocationStatus();
+    }
   }
 
   try {
+    await tokenReady;
+    if (session !== driveSession) throw new Error('drive-session-ended');
     const photoFileName = `CleanLog-${id}.jpg`;
     const photoFileId = file
-      ? await uploadFileToDrive(file, photoFileName, file.type || 'image/jpeg', driveFolderId)
+      ? await uploadOnce(save.photo, file, photoFileName, file.type || 'image/jpeg', folderId)
       : null;
 
     const payload = {
@@ -1556,38 +1809,44 @@ async function saveRecordToDrive(event) {
       category,
       date: datePart,
       time: timePart || '12:00',
-      place: selectedPhotoLocation?.place || (currentLanguage === 'ja' ? '写真から位置情報なし' : 'No location in photo'),
-      lat: Number.isFinite(selectedPhotoLocation?.lat) ? selectedPhotoLocation.lat : null,
-      lng: Number.isFinite(selectedPhotoLocation?.lng) ? selectedPhotoLocation.lng : null,
+      place: location?.place || (currentLanguage === 'ja' ? '写真から位置情報なし' : 'No location in photo'),
+      lat: Number.isFinite(location?.lat) ? location.lat : null,
+      lng: Number.isFinite(location?.lng) ? location.lng : null,
       photoFileId,
       photoFileName,
     };
 
     const dataFileName = `CleanLog-${id}.json`;
-    const dataFileId = await uploadFileToDrive(
+    const dataFileId = await uploadOnce(
+      save.data,
       new Blob([JSON.stringify(payload)], { type: 'application/json' }),
       dataFileName,
       'application/json',
-      driveFolderId,
+      folderId,
     );
+    if (session !== driveSession) throw new Error('drive-session-ended');
 
-    const record = {
-      ...payload,
-      dataFileId,
-      dataFileName,
-      image: file ? URL.createObjectURL(file) : '',
-    };
-    if (photoFileId && record.image) {
-      driveImageUrlCache.set(photoFileId, record.image);
-    }
+    unfinishedSave = null;
+    const record = { ...payload, dataFileId, dataFileName };
+    if (photoFileId) photos.put(photoFileId, file);
+    savedRecords.add(record);
 
+    // ちょうど終わった読み込みが、この記録をもう入れていることがある
+    const loadedIndex = records.findIndex((item) => item.dataFileId === dataFileId);
+    if (loadedIndex >= 0) records.splice(loadedIndex, 1);
     records.unshift(record);
     renderRecords();
     renderMarkers();
-    closeRecordModalView();
-    openDetail(record);
+    renderDateRangeSummary();
+    saveRecordButton.disabled = false;
+    if (formId === recordFormId) {
+      closeRecordModalView();
+      openDetail(record);
+    }
     window.alert(`${t('savedAlert')}\n${dataFileName}`);
   } catch {
+    // 保存中に入力画面を閉じていたら、写真が失われないように、もう一度出す
+    if (session === driveSession && formId === recordFormId) recordModal.classList.remove('hidden');
     window.alert(t('saveFailedAlert'));
   } finally {
     endBusy();
@@ -1688,8 +1947,10 @@ function refreshDetailPlaceText() {
 
 function openDetail(record) {
   activeDetailRecord = record;
+  // 前に見ていた記録の編集で取った現在位置を、この記録に持ち込まない
+  pendingDetailLocation = null;
   const category = categoryMap[getRecordCategoryKey(record)];
-  detailImage.src = getRecordImageSrc(record);
+  showRecordPhoto(detailImage, record, () => activeDetailRecord === record && !detailSheet.classList.contains('hidden'));
   detailImage.alt = record.title;
   detailCategoryBadge.textContent = getCategoryLabel(category);
   detailCategoryBadge.style.background = category.color;
@@ -1722,9 +1983,12 @@ function startDetailEdit() {
 
 function cancelDetailEdit() {
   detailEditForm.classList.add('hidden');
+  pendingDetailLocation = null;
+  refreshDetailPlaceText();
 }
 
 async function handleUseCurrentLocationForDetail() {
+  const record = activeDetailRecord;
   useCurrentLocationForDetailButton.disabled = true;
   detailLocationStatusText.classList.remove('hidden', 'error', 'approximate');
   detailLocationStatusText.textContent = currentLanguage === 'ja' ? '現在地を取得中…' : 'Getting current location…';
@@ -1732,6 +1996,8 @@ async function handleUseCurrentLocationForDetail() {
   const location = await requestPhotoLocation();
 
   useCurrentLocationForDetailButton.disabled = false;
+  // 待っている間に、別の記録を開いた・編集をやめた
+  if (record !== activeDetailRecord || detailEditForm.classList.contains('hidden')) return;
 
   if (location) {
     pendingDetailLocation = location;
@@ -1745,50 +2011,76 @@ async function handleUseCurrentLocationForDetail() {
   }
 }
 
-async function updateDetailRecord() {
-  if (!activeDetailRecord) return;
-  const nextCategory = detailCategoryInput.value || 'unclassified';
-  const nextDateTime = detailDateTimeInput.value || getDetailDateTimeValue(activeDetailRecord);
-  const [date, time] = nextDateTime.split('T');
-  activeDetailRecord.category = nextCategory;
-  activeDetailRecord.title = getCategoryLabel(categoryMap[nextCategory]);
-  activeDetailRecord.date = date.replace(/-/g, '/');
-  activeDetailRecord.time = time || '12:00';
+/**
+ * 編集で変えた項目だけを、記録のデータに入れて返す。変えていない項目は data のまま残す
+ * （ほかの端末が直した項目や、この端末にない種類を、古い内容で上書きしないため）
+ */
+function applyDetailEdit(data, edit) {
+  const next = { ...data, ...edit };
+  if (categoryMap[next.category]) next.title = getCategoryLabel(categoryMap[next.category]);
+  return next;
+}
 
+async function updateDetailRecord() {
+  const record = activeDetailRecord;
+  if (!record || updateDetailButton.disabled) return;
+
+  const edit = {};
+  const nextCategory = detailCategoryInput.value || 'unclassified';
+  if (nextCategory !== getRecordCategoryKey(record)) edit.category = nextCategory;
+  const currentDateTime = getDetailDateTimeValue(record);
+  const nextDateTime = detailDateTimeInput.value || currentDateTime;
+  if (nextDateTime !== currentDateTime) {
+    const [date, time] = nextDateTime.split('T');
+    edit.date = date.replace(/-/g, '/');
+    edit.time = time || '12:00';
+  }
   if (pendingDetailLocation) {
-    activeDetailRecord.lat = pendingDetailLocation.lat;
-    activeDetailRecord.lng = pendingDetailLocation.lng;
-    activeDetailRecord.place = pendingDetailLocation.place;
-    pendingDetailLocation = null;
+    edit.lat = pendingDetailLocation.lat;
+    edit.lng = pendingDetailLocation.lng;
+    edit.place = pendingDetailLocation.place;
   }
 
-  if (isGoogleLoggedIn && activeDetailRecord.dataFileId) {
+  if (isGoogleLoggedIn && record.dataFileId) {
+    const tokenReady = ensureFreshToken();
+    updateDetailButton.disabled = true;
     const endBusy = startBusy('busyUpdating');
     try {
-      // image と dataFileName は、ファイルに保存する内容から除くために取り出している
-      const { image, dataFileId, dataFileName, ...persisted } = activeDetailRecord;
+      await tokenReady;
+      const latest = await (await driveFetch(`https://www.googleapis.com/drive/v3/files/${record.dataFileId}?alt=media`)).json();
+      const persisted = applyDetailEdit(latest, edit);
       await updateDriveFileContent(
-        dataFileId,
+        record.dataFileId,
         new Blob([JSON.stringify(persisted)], { type: 'application/json' }),
         'application/json',
       );
+      Object.assign(record, persisted);
     } catch {
+      // 保存できていない内容を、保存できたように見せない。編集の画面はそのまま残るので、もう一度「更新」を押せる
       window.alert(t('updateFailedAlert'));
+      return;
     } finally {
       endBusy();
+      updateDetailButton.disabled = false;
     }
+  } else {
+    Object.assign(record, applyDetailEdit(record, edit));
   }
 
   renderRecords();
   renderMarkers(activeCategoryKeys);
   renderDateRangeSummary();
-  openDetail(activeDetailRecord);
+  // 待っている間に閉じた・消した・別の記録を開いた時は、そのまま
+  if (activeDetailRecord === record && !detailSheet.classList.contains('hidden')) openDetail(record);
 }
 
 async function deleteDetailRecord() {
   if (!activeDetailRecord) return;
   const recordToDelete = activeDetailRecord;
-  const recordIndex = records.findIndex((record) => record.id === recordToDelete.id);
+  const inDrive = isGoogleLoggedIn && Boolean(recordToDelete.dataFileId);
+  const tokenReady = inDrive ? ensureFreshToken() : null;
+  const session = driveSession;
+  const recordIndex = records.indexOf(recordToDelete);
   if (recordIndex >= 0) records.splice(recordIndex, 1);
   renderRecords();
   renderMarkers(activeCategoryKeys);
@@ -1796,18 +2088,33 @@ async function deleteDetailRecord() {
   activeDetailRecord = null;
   closeDetail();
 
-  if (isGoogleLoggedIn && recordToDelete.dataFileId) {
-    try {
-      await trashDriveFile(recordToDelete.dataFileId);
-      await trashDriveFile(recordToDelete.photoFileId);
-    } catch {
-      window.alert(t('deleteFailedAlert'));
+  if (!inDrive) return;
+  const endBusy = startBusy('busyDeleting');
+  let dataDeleted = false;
+  try {
+    await tokenReady;
+    await trashDriveFile(recordToDelete.dataFileId);
+    dataDeleted = true;
+    savedRecords.delete(recordToDelete);
+    await trashDriveFile(recordToDelete.photoFileId);
+  } catch {
+    if (session !== driveSession) return;
+    // ドライブに残っている記録は、画面からも消さない（消えたように見えて、次に開くと戻ってくるため）
+    if (!dataDeleted && !records.some((record) => record.dataFileId === recordToDelete.dataFileId)) {
+      records.splice(Math.min(Math.max(recordIndex, 0), records.length), 0, recordToDelete);
+      renderRecords();
+      renderMarkers(activeCategoryKeys);
+      renderDateRangeSummary();
     }
+    window.alert(t('deleteFailedAlert'));
+  } finally {
+    endBusy();
   }
 }
 
 function closeDetail() {
   detailSheet.classList.add('hidden');
+  detailImage.removeAttribute('src'); // 開いた写真の分のメモリを返す
 }
 
 closeDetailButton.addEventListener('click', closeDetail);
@@ -1825,14 +2132,14 @@ document.addEventListener('keydown', (event) => {
 
 function updateRecordCategoryOptions() {
   recordCategoryInput.innerHTML = categories
-    .map((category) => `<option value="${category.key}">${getCategoryLabel(category)}</option>`)
+    .map((category) => `<option value="${category.key}">${escapeHtml(getCategoryLabel(category))}</option>`)
     .join('');
   recordCategoryInput.insertAdjacentHTML('afterbegin', `<option value="">${t('selectType')}</option>`);
 }
 
 function updateDetailCategoryOptions() {
   detailCategoryInput.innerHTML = categories
-    .map((category) => `<option value="${category.key}">${getCategoryLabel(category)}</option>`)
+    .map((category) => `<option value="${category.key}">${escapeHtml(getCategoryLabel(category))}</option>`)
     .join('');
   detailCategoryInput.insertAdjacentHTML('afterbegin', `<option value="unclassified">${getCategoryLabel(categoryMap.unclassified)}</option>`);
 }
@@ -1849,13 +2156,13 @@ function renderSettingsCategories() {
     item.setAttribute('aria-label', `${category.label}を編集`);
     item.innerHTML = `
       <span class="color-dot" style="background:${category.color}"></span>
-      <span class="settings-category-name">${getCategoryLabel(category)}</span>
+      <span class="settings-category-name">${escapeHtml(getCategoryLabel(category))}</span>
     `;
 
     const editCategory = () => {
       item.classList.add('editing');
       item.innerHTML = `
-        <input class="category-edit-input" type="text" maxlength="20" value="${category.label}" aria-label="ごみの種類名" />
+        <input class="category-edit-input" type="text" maxlength="20" value="${escapeHtml(category.label)}" aria-label="ごみの種類名" />
         <input class="category-edit-color" type="color" value="${category.color}" aria-label="ごみの種類の色" />
         <div class="category-edit-actions">
           <button type="button" class="category-edit-save">保存</button>
@@ -1934,13 +2241,14 @@ function currentDevice() {
   };
 }
 
-async function listDriveFolderFiles(folderId) {
-  const query = encodeURIComponent(`'${folderId}' in parents and trashed=false`);
+async function listDriveFolderFiles() {
+  const parents = driveFolderIds.map((id) => `'${id}' in parents`).join(' or ');
+  const query = encodeURIComponent(`(${parents}) and trashed=false`);
   const files = [];
   let pageToken = '';
   do {
     const url =
-      `https://www.googleapis.com/drive/v3/files?q=${query}&fields=nextPageToken,files(id,name,modifiedTime,createdTime)` +
+      `https://www.googleapis.com/drive/v3/files?q=${query}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,createdTime)` +
       `&pageSize=1000&spaces=drive${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
     const data = await (await driveFetch(url)).json();
     files.push(...(data.files || []));
@@ -1961,10 +2269,14 @@ const deviceApi = {
  * the records are not shown or saved on this device (the settings screen can still remove unused devices).
  */
 async function registerDeviceAndLoad() {
+  const session = driveSession;
+  // フォルダーの中の一覧は、端末の登録と記録の読み込みで使い回す
+  const folderFiles = await listDriveFolderFiles();
   try {
-    await window.LogDevices.ensureRegistered(deviceApi, await listDriveFolderFiles(driveFolderId), driveFolderId, currentDevice());
+    await window.LogDevices.ensureRegistered(deviceApi, folderFiles, driveFolderId, currentDevice());
     isDeviceLimited = false;
   } catch (error) {
+    if (session !== driveSession) throw error;
     if (error instanceof window.LogDevices.DeviceLimitError) {
       isDeviceLimited = true;
       records.length = 0;
@@ -1979,7 +2291,7 @@ async function registerDeviceAndLoad() {
     console.error('[device-register]', error);
   }
   updateDeviceControls();
-  await loadRecordsFromDrive();
+  await loadRecordsFromDrive(folderFiles);
 }
 
 function updateDeviceControls() {
@@ -2079,7 +2391,13 @@ async function removeDevice(device, name) {
       console.error('[devices]', error);
     }
     // This device was over the limit: now that a slot may be free, try to register again (before redrawing the list).
-    if (isDeviceLimited && isGoogleLoggedIn) await registerDeviceAndLoad();
+    if (isDeviceLimited && isGoogleLoggedIn) {
+      try {
+        await registerDeviceAndLoad();
+      } catch (error) {
+        console.error('[devices]', error);
+      }
+    }
   } finally {
     endBusy();
   }
@@ -2098,35 +2416,31 @@ function updateExportControls() {
   exportNote.textContent = !isGoogleLoggedIn ? t('exportNeedLogin') : records.length === 0 ? t('exportNoRecords') : '';
 }
 
+/** 書き出す写真。ドライブからもう消えている写真は null。通信の失敗は、写真が欠けた書き出しにしないためにエラーにする */
 async function loadRecordPhotoBlob(record) {
-  if (!record.photoFileId) return null;
-  if (record.image && record.image.startsWith('blob:')) {
-    try {
-      return await (await fetch(record.image)).blob();
-    } catch {
-      // Fall back to downloading it from Drive.
-    }
+  try {
+    return photos.peekBlob(record.photoFileId) || await downloadDrivePhoto(record.photoFileId);
+  } catch (error) {
+    if (error.status !== 404) throw error;
+    console.error('[export-photo]', record.photoFileId, error);
+    return null;
   }
-  return (await driveFetch(`https://www.googleapis.com/drive/v3/files/${record.photoFileId}?alt=media`)).blob();
 }
 
-/** Finds a sub-folder by name inside parentId, creating it when missing. */
-async function ensureDriveSubfolder(parentId, name) {
-  const query = encodeURIComponent(
-    `name='${name}' and mimeType='application/vnd.google-apps.folder' and '${parentId}' in parents and trashed=false`,
-  );
-  const listResponse = await driveFetch(
-    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id)&orderBy=createdTime&spaces=drive`,
-  );
-  const listData = await listResponse.json();
-  if (listData.files && listData.files.length > 0) return listData.files[0].id;
-
-  const createResponse = await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parentId] }),
-  });
-  return (await createResponse.json()).id;
+/** 写真を書き出し先のフォルダーに入れる。ドライブの中で複製するので、写真を端末まで読み込まない */
+async function copyPhotoToFolder(entry, folderId) {
+  try {
+    await driveFetch(`https://www.googleapis.com/drive/v3/files/${entry.record.photoFileId}/copy?fields=id`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: entry.name, parents: [folderId] }),
+    });
+  } catch (error) {
+    // 返事が届かなかっただけなら、もう複製できていることがある
+    if (isTemporaryError(error) && await findDriveFile(entry.name, folderId)) return;
+    const blob = await entry.load();
+    if (blob) await uploadOnce({}, blob, entry.name, blob.type || 'image/jpeg', folderId);
+  }
 }
 
 function showExportStatus(message, { error = false, folderId = null } = {}) {
@@ -2144,12 +2458,14 @@ function showExportStatus(message, { error = false, folderId = null } = {}) {
 
 async function exportData(to) {
   if (isExporting || !isGoogleLoggedIn || records.length === 0) return;
+  const tokenReady = ensureFreshToken();
   isExporting = true;
   showExportStatus('');
   updateExportControls();
   // ボタンの「書き出し中…」の代わりに、書き出し先に合わせた砂時計の表示を出す
   const endBusy = startBusy(to === 'drive' ? 'busyExportDrive' : 'busyExportZip');
   try {
+    await tokenReady;
     const pkg = await window.LogExport.buildPackage({
       appName: driveConfig.folderName,
       lang: currentLanguage,
@@ -2160,14 +2476,20 @@ async function exportData(to) {
     });
 
     if (to === 'drive') {
-      const folderId = await ensureDriveSubfolder(driveFolderId, pkg.baseName);
-      for (const file of pkg.entries) {
-        const mimeType = file.name.endsWith('.json')
-          ? 'application/json'
-          : file.name.endsWith('.xlsx')
-            ? window.LogExport.XLSX_MIME
-            : 'image/jpeg';
-        await uploadFileToDrive(new Blob([file.data]), file.name, mimeType, folderId);
+      const folderId = await createDriveFolder(pkg.baseName, driveFolderId);
+      try {
+        await mapWithLimit(pkg.entries, 4, async (entry) => {
+          if (entry.record) {
+            await copyPhotoToFolder(entry, folderId);
+            return;
+          }
+          const mimeType = entry.name.endsWith('.json') ? 'application/json' : window.LogExport.XLSX_MIME;
+          await uploadOnce({}, new Blob([entry.data]), entry.name, mimeType, folderId);
+        });
+      } catch (error) {
+        // 途中までの書き出しを、全部そろったものと間違えないように片付ける
+        await trashDriveFile(folderId).catch(() => {});
+        throw error;
       }
       showExportStatus(`${t('exportDone')}${pkg.baseName}`, { folderId });
     } else {
@@ -2239,7 +2561,10 @@ function addCategory(event) {
 }
 
 function renderRecords() {
+  photos.stopWatching();
   recordList.innerHTML = '';
+  recordListStale = activeTab !== 'list';
+  if (recordListStale) return;
 
   const visibleRecords = getRecordsInRange();
 
@@ -2248,14 +2573,15 @@ function renderRecords() {
     const article = document.createElement('article');
     article.className = 'record-item';
     article.innerHTML = `
-      <img class="record-photo" src="${getRecordImageSrc(item)}" alt="${item.title}" />
+      <img class="record-photo" src="${buildPlaceholderImage(category.color, getCategoryLabel(category).slice(0, 1))}" alt="${escapeHtml(item.title)}" />
       <div class="record-main">
-        <p class="record-title">${item.title}</p>
-        <div class="record-meta">${getRecordPlaceText(item)}</div>
-        <span class="record-badge" style="background:${category.color}">${getCategoryLabel(category)}</span>
+        <p class="record-title">${escapeHtml(item.title)}</p>
+        <div class="record-meta">${escapeHtml(getRecordPlaceText(item))}</div>
+        <span class="record-badge" style="background:${category.color}">${escapeHtml(getCategoryLabel(category))}</span>
       </div>
-      <div class="record-time">${item.time}</div>
+      <div class="record-time">${escapeHtml(item.time)}</div>
     `;
+    if (item.photoFileId) photos.showWhenVisible(article.querySelector('.record-photo'), item.photoFileId);
     article.addEventListener('click', () => {
       if (activeTab === 'map' && hasValidCoordinates(item)) {
         map.flyTo([item.lat, item.lng], 17, { duration: 1.2 });
@@ -2267,21 +2593,24 @@ function renderRecords() {
 }
 
 function buildPopupContent(record) {
-  return `
-    <div class="record-popup">
-      <img src="${getRecordImageSrc(record)}" alt="${record.title}" />
-      <h4>${record.title}</h4>
-      <p>${getRecordPlaceText(record)}</p>
-      <p>${record.date || '2026/09/12'} ${record.time}</p>
-      <button type="button" class="popup-detail-button" data-record-id="${record.id}">${t('detailButton')}</button>
-    </div>
+  const content = document.createElement('div');
+  content.className = 'record-popup';
+  content.innerHTML = `
+    <img alt="${escapeHtml(record.title)}" />
+    <h4>${escapeHtml(record.title)}</h4>
+    <p>${escapeHtml(getRecordPlaceText(record))}</p>
+    <p>${escapeHtml(record.date || '2026/09/12')} ${escapeHtml(record.time)}</p>
+    <button type="button" class="popup-detail-button">${t('detailButton')}</button>
   `;
+  showRecordPhoto(content.querySelector('img'), record);
+  content.querySelector('button').addEventListener('click', () => openDetail(record));
+  return content;
 }
 
 function buildMarkerIcon(color, label = 'G') {
   return L.divIcon({
     className: 'custom-marker-wrap',
-    html: `<div class="custom-marker" style="background:${color}">${label}</div>`,
+    html: `<div class="custom-marker" style="background:${color}">${escapeHtml(label)}</div>`,
     iconSize: [22, 22],
     iconAnchor: [11, 11],
     popupAnchor: [0, -14],
@@ -2310,25 +2639,19 @@ function renderMarkers(activeCategories = activeCategoryKeys) {
   window.mapMarkers.forEach((marker) => map.removeLayer(marker));
   window.mapMarkers = [];
 
-  getMapVisibleRecords()
-    .filter((record) => activeCategories.includes(getRecordCategoryKey(record)))
+  // 地図が動いている途中は、見えている範囲がまだ前のままなので、範囲では絞らない（絞ると、外れたマークが出ないままになる）
+  matchingRecords
     .forEach((record) => {
       const category = categoryMap[record.category] || categoryMap.unclassified;
       const marker = L.marker([record.lat, record.lng], {
         icon: buildMarkerIcon(category.color, getCategoryLabel(category).slice(0, 1)),
       }).addTo(map);
 
-      marker.bindPopup(buildPopupContent(record), {
+      // 中身（写真）は、マークを押した時に作る
+      marker.bindPopup(() => buildPopupContent(record), {
         className: 'record-popup-wrapper',
         closeButton: true,
         maxWidth: 220,
-      });
-
-      marker.on('popupopen', () => {
-        const detailButton = document.querySelector('[data-record-id="' + record.id + '"]');
-        if (detailButton) {
-          detailButton.addEventListener('click', () => openDetail(record), { once: true });
-        }
       });
 
       window.mapMarkers.push(marker);
@@ -2388,6 +2711,9 @@ function centerOnCurrentLocation() {
     { enableHighAccuracy: false, timeout: 15000, maximumAge: 30000 },
   );
 }
+
+// 前回のログインに戻り、記録を読み終わるのを待つ（記録の画面を開く時に使う）
+let driveSessionReadyPromise = Promise.resolve();
 
 // Tracks the initial, launch-time location fetch so a photo taken in the
 // first few seconds after opening the app (before this resolves) can wait
@@ -2497,7 +2823,7 @@ L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '&copy; OpenStreetMap contributors',
 }).addTo(map);
 
-map.on('moveend zoomend', renderDateRangeSummary);
+map.on('moveend', renderDateRangeSummary);
 
 // Signed-out visitors see the sample records, so only a returning user (whose Drive records load next) starts on today.
 if (localStorage.getItem(DRIVE_SESSION_KEY)) {
@@ -2513,7 +2839,7 @@ window.map = map;
 // loading Drive records, so the map opens on "where you are" as fast as
 // possible instead of waiting on the network round trip for Drive first.
 centerMapOnCurrentLocationOnLoad();
-const driveSessionReadyPromise = restoreDriveSession();
+driveSessionReadyPromise = restoreDriveSession();
 
 // Offline support (also what lets the Android app open without a connection). See sw.js
 if ('serviceWorker' in navigator) {
