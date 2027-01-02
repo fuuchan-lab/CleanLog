@@ -725,6 +725,10 @@ h1 {
   border-radius: 24px 24px 0 0;
   padding: 16px 16px 30px;
   box-shadow: var(--sheet-shadow);
+  /* 縦の短い画面や縦長の写真でも、上の「×」から下のボタンまで届くようにする */
+  max-height: 100vh;
+  max-height: 100dvh;
+  overflow-y: auto;
 }
 
 .settings-card {
